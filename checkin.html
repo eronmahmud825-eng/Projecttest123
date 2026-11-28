@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Company Check-in</title>
+<style>
+:root{--bg:#07090b;--panel:#0e1317;--line:#1f2a31;--ink:#e6edf1;--mute:#7d8c96;--green:#3ddc84;--red:#ff5c5c;--amber:#ffb84d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:20px}
+h1{font-size:1.4rem;margin:0 0 16px}
+.grid{display:grid;gap:16px;grid-template-columns:1fr}
+@media(min-width:800px){.grid{grid-template-columns:1fr 1fr}}
+.cam{position:relative;background:#000;border:1px solid var(--line);border-radius:8px;overflow:hidden;aspect-ratio:4/3}
+.cam video,.cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#term{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;height:300px;overflow:hidden;
+  font-family:ui-monospace,Consolas,Menlo,monospace;font-size:.85rem;line-height:1.5;color:var(--green);display:flex;flex-direction:column;justify-content:flex-end}
+@media(min-width:800px){#term{height:auto}}
+#term div{white-space:pre-wrap;word-break:break-all}
+#term .big{font-size:1.1rem;font-weight:700;color:var(--ink)}
+#term .bad{color:var(--red);font-weight:700}
+#term .dim{color:var(--mute)}
+button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:6px;background:var(--green);color:#04210f;font:inherit;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+#status{margin-top:10px;color:var(--mute);min-height:1.5em}
+#status.warn{color:var(--amber)}#status.ok{color:var(--green)}
+footer{margin-top:20px;color:var(--mute);font-size:.8rem;text-align:center}
+</style>
+</head>
+<body>
+<main>
+<h1>Company check-in</h1>
+<div class="grid">
+<div>
+<div class="cam"><video id="video" autoplay muted playsinline></video><canvas id="overlay"></canvas></div>
+<button id="start" disabled>Start camera and sound</button>
+<div id="status">Loading face models…</div>
+</div>
+<div id="term" aria-live="polite"></div>
+</div>
+<footer>© Eron. All rights reserved. This application is for security use only.</footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/dist/face-api.js"></script>
+<script>
+const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model/";
+const STORE = "employees-v1", NEEDED = 4;
+const $ = id => document.getElementById(id);
+const video = $("video"), overlay = $("overlay"), term = $("term"), statusEl = $("status");
+const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 512, scoreThreshold: 0.5 });
+let employees = [], matcher = null, busy = false, finished = false, lostAt = 0, samples = [], prev = null;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const rnd = n => Math.floor(Math.random() * n);
+const hex = n => Array.from({ length: n }, () => rnd(16).toString(16)).join("");
+function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ""; }
+
+/* ---------- scan quality (light, blur, motion, size) ---------- */
+const Q = { minBright: 55, maxBright: 215, minSharp: 25, minFace: 0.2, maxMove: 0.03 };
+const qc = document.createElement("canvas"); qc.width = qc.height = 96;
+const qx = qc.getContext("2d", { willReadFrequently: true });
+function quality(video, box) {
+  const W = video.videoWidth, H = video.videoHeight;
+  const x = Math.max(0, box.x), y = Math.max(0, box.y);
+  const w = Math.min(box.width, W - x), h = Math.min(box.height, H - y);
+  qx.drawImage(video, x, y, w, h, 0, 0, 96, 96);
+  const px = qx.getImageData(0, 0, 96, 96).data, g = new Float32Array(96 * 96);
+  let sum = 0;
+  for (let i = 0; i < g.length; i++) { g[i] = 0.299 * px[i*4] + 0.587 * px[i*4+1] + 0.114 * px[i*4+2]; sum += g[i]; }
+  let ls = 0, ls2 = 0, n = 0;
+  for (let r = 1; r < 95; r++) for (let c = 1; c < 95; c++) {
+    const k = r * 96 + c, l = 4 * g[k] - g[k-1] - g[k+1] - g[k-96] - g[k+96];
+    ls += l; ls2 += l * l; n++;
+  }
+  return { bright: sum / g.length, sharp: ls2 / n - (ls / n) ** 2, size: box.width / W };
+}
+function problem(q, move) {
+  if (q.size < Q.minFace) return "Move closer to the camera.";
+  if (q.bright < Q.minBright) return "Too dark. Add more light on your face.";
+  if (q.bright > Q.maxBright) return "Too bright. Avoid strong light on or behind the face.";
+  if (move > Q.maxMove) return "Hold still. Motion blur detected.";
+  if (q.sharp < Q.minSharp) return "Picture is blurry. Hold still and clean the camera lens.";
+  return null;
+}
+function avgDesc(list) {
+  const out = new Float32Array(128);
+  list.forEach(d => { for (let i = 0; i < 128; i++) out[i] += d[i] / list.length; });
+  return out;
+}
+async function sharpenCamera(stream) {
+  try {
+    await stream.getVideoTracks()[0].applyConstraints({ advanced: [
+      { focusMode: "continuous" }, { exposureMode: "continuous" }, { whiteBalanceMode: "continuous" } ] });
+  } catch (e) { /* not supported on this device */ }
+}
+
+/* ---------- right-side terminal ---------- */
+function addLine(cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  term.appendChild(d);
+  while (term.children.length > 16) term.removeChild(term.firstChild);
+  return d;
+}
+async function typeLine(text, cls, delay = 4) {
+  const d = addLine(cls);
+  for (const ch of text) { d.textContent += ch; await sleep(delay); }
+}
+function fakeCode() {
+  const t = [
+    () => "face.descriptor[" + rnd(128) + "] = " + (Math.random() * 0.6 - 0.3).toFixed(6),
+    () => "0x" + hex(8) + " 0x" + hex(8) + " 0x" + hex(8),
+    () => "landmarks.point(" + rnd(68) + ") = [" + rnd(640) + ", " + rnd(480) + "]",
+    () => "match.distance = " + (Math.random() * 0.5).toFixed(5),
+    () => "tensor.shape = [1, 150, 150, 3]  ok",
+    () => "sha256:" + hex(24)
+  ];
+  return t[rnd(t.length)]();
+}
+async function codeBurst(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) await typeLine(fakeCode(), "", 2);
+}
+
+/* ---------- voice ---------- */
+function speakP(text) {
+  return new Promise(resolve => {
+    if (!("speechSynthesis" in window)) return resolve();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-US"; u.rate = 0.95;
+    const done = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(done, 9000);
+    u.onend = done; u.onerror = done;
+    speechSynthesis.speak(u);
+  });
+}
+
+/* ---------- sequences ---------- */
+async function intro() {
+  await Promise.all([
+    (async () => {
+      await typeLine("THIS PROJECT WAS CREATED AND PREPARED BY ERON", "big", 18);
+      await typeLine("COPYRIGHT © ERON. ALL RIGHTS RESERVED.", "big", 18);
+      await typeLine("WARNING: THIS APPLICATION IS FOR SECURITY USE ONLY,", "bad", 18);
+      await typeLine("NOT FOR ANY OTHER PURPOSE.", "bad", 18);
+    })(),
+    speakP("This project was created and prepared by Eron. Copyright Eron. All rights reserved. Warning. This application is for security use only, and not for any other purpose.")
+  ]);
+}
+async function welcome(emp) {
+  await codeBurst(1400);
+  await Promise.all([typeLine("SCAN SUCCESSFUL", "big"), speakP("Scan successful.")]);
+  await Promise.all([typeLine("NAME   : " + emp.name, "big"), speakP(emp.name)]);
+  await Promise.all([typeLine("AGE    : " + emp.age, "big"), speakP("Age " + emp.age + ".")]);
+  await typeLine("GENDER : " + emp.gender, "big");
+  await Promise.all([typeLine("WELCOME TO THE COMPANY", "big"), speakP("Welcome to the company.")]);
+}
+async function reject() {
+  await codeBurst(1000);
+  await Promise.all([typeLine("UNKNOWN PERSON - NOT REGISTERED", "bad"), speakP("Unknown person. You are not registered.")]);
+}
+
+/* ---------- setup and loop ---------- */
+async function init() {
+  try { employees = JSON.parse(localStorage.getItem(STORE)) || []; } catch (e) { employees = []; }
+  try {
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+    ]);
+  } catch (e) { setStatus("Models failed to load. Check your internet and reload.", "warn"); return; }
+  if (employees.length) {
+    matcher = new faceapi.FaceMatcher(
+      employees.map(e => new faceapi.LabeledFaceDescriptors(e.name, [new Float32Array(e.descriptor)])), 0.5);
+    setStatus("Ready. Press the button to start.");
+  } else {
+    setStatus("No employees yet. Open register.html on the same address first.", "warn");
+  }
+  $("start").disabled = false;
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  setStatus("Please listen…");
+  await intro();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream; await video.play(); sharpenCamera(stream);
+  } catch (e) { setStatus("Camera blocked. Allow camera access and use localhost or https.", "warn"); $("start").disabled = false; return; }
+  $("start").style.display = "none";
+  setStatus("Waiting for a face…");
+  loop();
+};
+
+async function loop() {
+  if (video.videoWidth) {
+    overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+    const ctx = overlay.getContext("2d"); ctx.clearRect(0, 0, overlay.width, overlay.height);
+    const d = busy ? null : await faceapi.detectSingleFace(video, opts).withFaceLandmarks().withFaceDescriptor();
+    if (!busy) {
+      if (!d) {
+        if (!lostAt) lostAt = Date.now();
+        samples = []; prev = null;
+        if (Date.now() - lostAt > 3000) finished = false;
+        if (!finished) setStatus("Waiting for a face…");
+      } else {
+        lostAt = 0;
+        const b = d.detection.box;
+        if (finished) {
+          setStatus("Done. Step away so the next person can scan.");
+        } else {
+          const q = quality(video, b);
+          const move = prev ? Math.hypot(b.x - prev.x, b.y - prev.y) / video.videoWidth : 0;
+          prev = b;
+          const p = problem(q, move);
+          ctx.lineWidth = 4;
+          if (p) { samples = []; ctx.strokeStyle = "#ffb84d"; setStatus(p, "warn"); }
+          else {
+            ctx.strokeStyle = "#3ddc84"; samples.push(d.descriptor);
+            setStatus("Hold still… " + samples.length + "/" + NEEDED, "ok");
+          }
+          ctx.strokeRect(b.x, b.y, b.width, b.height);
+          if (samples.length >= NEEDED) {
+            const desc = avgDesc(samples); samples = [];
+            const m = matcher ? matcher.findBestMatch(desc) : null;
+            const emp = m && m.label !== "unknown" ? employees.find(e => e.name === m.label) : null;
+            busy = true; setStatus("Scanning…", "ok");
+            try { await (emp ? welcome(emp) : reject()); } finally { busy = false; finished = true; }
+          }
+        }
+      }
+    }
+  }
+  setTimeout(loop, 100);
+}
+
+init();
+</script>
+</body>
+</html>
+
